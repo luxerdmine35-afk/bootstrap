@@ -2,12 +2,26 @@ import sys
 import subprocess
 import time
 from datetime import datetime
-from colorama import Fore, init
 import os
 import shutil
 import hashlib
-from cryptography.fernet import Fernet
-import requests
+
+# colorama/cryptography/requests diimpor SETELAH ensure_env() (lihat load_deps), supaya paket yang belum ada
+# bisa dipasang/ditunjukkan petunjuknya dulu, bukan crash ImportError di baris atas.
+Fore = init = Fernet = requests = None
+
+
+def is_termux():
+    return "com.termux" in os.environ.get("PREFIX", "")
+
+
+def load_deps():
+    global Fore, init, Fernet, requests
+    from colorama import Fore, init
+    from cryptography.fernet import Fernet
+    import requests
+
+    init(autoreset=True)
 
 
 def get_pip_cmd():
@@ -27,18 +41,24 @@ REQUIRED_PACKAGES = ["requests", "colorama", "cryptography"]
 def ensure_env():
     pip_cmd = get_pip_cmd()
     if not pip_cmd:
-        log("❌ pip not found, please install pip manually", Fore.RED)
+        print("❌ pip not found, please install pip manually")
         sys.exit(1)
     for pkg in REQUIRED_PACKAGES:
         try:
             __import__(pkg)
         except ImportError:
-            log(f"📦 Installing {pkg}...", Fore.YELLOW)
+            if is_termux() and pkg == "cryptography":  # pip tak bisa membangun cryptography di Termux
+                print("❌ cryptography belum ada. Jalankan: pkg install python-cryptography python-psutil")
+                print("   (atau jalankan termux_setup.sh)")
+                sys.exit(1)
+            print(f"📦 Installing {pkg}...")
             try:
                 subprocess.check_call(pip_cmd + ["install", pkg])
-                log(f"✅ {pkg} installed", Fore.GREEN)
+                print(f"✅ {pkg} installed")
             except Exception as e:
-                log(f"❌ Failed to install {pkg}: {e}", Fore.RED)
+                print(f"❌ Failed to install {pkg}: {e}")
+                if is_termux():
+                    print("   Di Termux: pkg install python-cryptography python-psutil")
                 sys.exit(1)
 
 
@@ -73,17 +93,22 @@ def pip_cache_clean():
         pass
 
 
-init(autoreset=True)
 LAUNCHER_URLS = ["https://raw.githubusercontent.com/LIVEXORD/url/refs/heads/main/launcher.py.enc"]
 LAUNCHER_API_URL = "https://api.github.com/repos/LIVEXORD/url/contents/launcher.py.enc?ref=main"
 SERVER_URL_SOURCE = "https://raw.githubusercontent.com/LIVEXORD/url/refs/heads/main/url.txt"
+LAUNCHER_SIG_URL = "https://raw.githubusercontent.com/LIVEXORD/url/refs/heads/main/launcher.py.sig"
+LAUNCHER_SIG_API_URL = "https://api.github.com/repos/LIVEXORD/url/contents/launcher.py.sig?ref=main"
+# Kunci publik Ed25519 penanda tangan launcher (base64, 32 byte). Akar kepercayaan: server/url.txt/GitHub saja TIDAK cukup untuk menjalankan kode.
+LAUNCHER_SIGN_PUBKEY_B64 = "YKscY/bozl1Jhlm6e7ngOA5l8zfBH0PRYdP+ygTyYA0="
 
 
 def now_ts():
     return datetime.now().strftime("[%Y:%m:%d ~ %H:%M:%S] |")
 
 
-def log(message, color=Fore.RESET):
+def log(message, color=None):
+    if color is None:
+        color = Fore.RESET  # Fore baru terisi setelah load_deps(); jangan dijadikan default argumen
     safe_message = str(message).encode("utf-8", "backslashreplace").decode("utf-8")
     print(Fore.LIGHTBLACK_EX + now_ts() + " " + color + safe_message + Fore.RESET)
 
@@ -154,8 +179,35 @@ def fetch_launcher_ciphertext(prefer_fresh=False):
     raise RuntimeError("Failed to fetch launcher ciphertext")
 
 
+def verify_launcher_signature(sha256_hex, sig_text, pubkey_b64=None):
+    """sig_text = 'sha256hex\\nsigbase64'. Lempar exception bila hash tidak cocok atau tanda tangan salah."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    parts = sig_text.split()
+    if len(parts) != 2 or parts[0] != sha256_hex:
+        raise ValueError("launcher signature does not match launcher hash")
+    pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pubkey_b64 or LAUNCHER_SIGN_PUBKEY_B64))
+    pub.verify(base64.b64decode(parts[1]), sha256_hex.encode())
+
+
+def fetch_launcher_signature(prefer_fresh=False):
+    sources = [(LAUNCHER_SIG_URL, None)]
+    if prefer_fresh:
+        sources.insert(0, (LAUNCHER_SIG_API_URL, {"Accept": "application/vnd.github.raw"}))
+    for url, headers in sources:
+        try:
+            r = requests.get(url, timeout=10, headers=headers)
+            if r.status_code == 200 and r.text.strip():
+                return r.text.strip()
+        except Exception as e:
+            log(f"⚠️ Signature fetch error: {e}", Fore.RED)
+    raise RuntimeError("Failed to fetch launcher signature")
+
+
 def main():
     ensure_env()
+    load_deps()
     brutal_cleaner()
     pip_cache_clean()
     log("🌐 Resolving server URL...", Fore.CYAN)
@@ -174,6 +226,7 @@ def main():
             candidate = plaintext_bytes.decode("utf-8")
             if hashlib.sha256(candidate.encode()).hexdigest() != expected_hash:
                 raise ValueError("integrity hash mismatch")
+            verify_launcher_signature(expected_hash, fetch_launcher_signature(prefer_fresh=attempt > 1))
             source = candidate
             break
         except Exception as e:
