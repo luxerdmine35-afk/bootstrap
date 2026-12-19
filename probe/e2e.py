@@ -7,6 +7,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+# runner Windows: pipe default cp1252, log berisi emoji
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 OLD, NEW = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 NAME = OLD.name
 BLOCK = (Path(__file__).parent / "block.py").read_text(encoding="utf-8")
