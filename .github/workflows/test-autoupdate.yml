@@ -1,0 +1,33 @@
+name: test-autoupdate
+"on":
+  push:
+    branches: [test/autoupdate]
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            ext: ".exe"
+          - os: ubuntu-latest
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "nuitka==4.3.5" zstandard requests colorama cryptography
+      - name: Build old and new probe
+        shell: bash
+        run: |
+          for g in old new; do
+            python -m nuitka --onefile --assume-yes-for-downloads \
+              --include-package=requests --include-package=colorama --include-package=cryptography \
+              --output-dir=build/$g --output-filename=rollercoin${{ matrix.ext }} probe/boot_$g.py
+          done
+      - name: E2E
+        shell: bash
+        run: python probe/e2e.py build/old/rollercoin${{ matrix.ext }} build/new/rollercoin${{ matrix.ext }}
