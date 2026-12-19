@@ -29,6 +29,16 @@ print("PROBE env", sorted(k for k in os.environ if "NUITKA" in k.upper() or k ==
 if info.get("bg") == 1:
     print("PROBE NEW", flush=True)
     sys.exit(7)
+if os.environ.get("PROBE_FAIL_START"):
+    _real_popen = subprocess.Popen
+
+    def _popen(cmd, *a, **k):
+        if cmd[0] != "git":
+            raise OSError("blocked by test")
+        return _real_popen(cmd, *a, **k)
+
+    subprocess.Popen = _popen
+_restore_user_files()
 base = os.path.dirname(os.path.abspath(sys.argv[0]))
 print("PROBE https", _git(base, "ls-remote", "https://codeberg.org/LIVEXORDS1/rollercoin-bot.git", "HEAD").split()[0].decode(), flush=True)
 _auto_update_bootstrap({"bot": "rollercoin-bot"})
@@ -45,7 +55,7 @@ def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
-def scenario(label, allow_hash, expect_code, expect_hash):
+def scenario(label, allow_hash, expect_code, expect_hash, fail_start=False):
     root = Path(tempfile.mkdtemp(prefix="e2e "))
     origin, seed, client = root / "origin.git", root / "seed", root / "bot folder"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
@@ -66,6 +76,9 @@ def scenario(label, allow_hash, expect_code, expect_hash):
     launcher = root / "launcher.py"
     launcher.write_text(HEAD + BLOCK + TAIL.replace("__HASH__", allow_hash), encoding="utf-8")
     env = dict(os.environ, PROBE_LAUNCHER=str(launcher), PYTHONIOENCODING="utf-8")
+    if fail_start:
+        env["PROBE_FAIL_START"] = "1"
+    old_head = subprocess.run(["git", "-C", str(client), "rev-parse", "HEAD"], check=True, capture_output=True).stdout
 
     def run():
         # cwd sengaja bukan folder bot (seperti shortcut)
@@ -79,6 +92,13 @@ def scenario(label, allow_hash, expect_code, expect_hash):
     assert sha(client / NAME) == expect_hash, f"{label}: program hash"
     assert (client / "config.json").read_text() == '{"mine": 1}', f"{label}: config lost"
     assert not (client / ".git" / "index.lock").exists(), f"{label}: index.lock left"
+    assert not (client / ".git" / "livexords_saved").exists(), f"{label}: backup left"
+    if fail_start:
+        assert "could not start" in out and "Could not" not in out, f"{label}: rollback warnings"
+        head = subprocess.run(["git", "-C", str(client), "rev-parse", "HEAD"], check=True, capture_output=True).stdout
+        assert head == old_head, f"{label}: HEAD not restored"
+        dirty = subprocess.run(["git", "-C", str(client), "status", "--porcelain"], check=True, capture_output=True, text=True).stdout
+        assert dirty.split() == ["M", "config.json"], f"{label}: tree {dirty!r}"
     if expect_code == 7:
         after = out.split("Restarting", 1)[1]
         assert "args ['a1', 'b 2']" in after, f"{label}: args"
@@ -90,3 +110,4 @@ def scenario(label, allow_hash, expect_code, expect_hash):
 assert sha(OLD) != sha(NEW)
 scenario("update", sha(NEW), 7, sha(NEW))
 scenario("bad-checksum", "0" * 64, 3, sha(OLD))
+scenario("start-failure", sha(NEW), 3, sha(OLD), fail_start=True)

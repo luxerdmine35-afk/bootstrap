@@ -144,27 +144,84 @@ def _user_files(base):
     return saved
 
 
+def _write_files(saved):
+    """Tulis balik file pengguna satu per satu; True bila semua berhasil."""
+    ok = True
+    for path, content in saved.items():
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(content)
+        except OSError as e:
+            ok = False
+            log(f"⚠️ Could not restore {path} ({e})", Fore.YELLOW)
+    return ok
+
+
+def _save_user_files(base, saved):
+    """Salinan di disk: bila proses mati di tengah reset, isi file pengguna tidak hilang."""
+    final = os.path.join(base, ".git", "livexords_saved")
+    tmp = final + ".tmp"
+    _drop_dir(tmp)
+    _drop_dir(final)
+    os.makedirs(tmp)
+    _write_files({os.path.join(tmp, os.path.relpath(p, base)): c for p, c in saved.items()})
+    os.replace(tmp, final)  # hanya salinan lengkap yang dipakai untuk memulihkan
+
+
+def _drop_dir(path):
+    for root, dirs, files in os.walk(path, topdown=False):
+        for n in files:
+            os.remove(os.path.join(root, n))
+        for n in dirs:
+            os.rmdir(os.path.join(root, n))
+    if os.path.isdir(path):
+        os.rmdir(path)
+
+
+def _restore_user_files():
+    """Pulihkan file pengguna bila update sebelumnya terputus. Dipanggil sebelum config dibaca."""
+    try:
+        base = os.path.dirname(os.path.abspath(sys.argv[0]))
+        store = os.path.join(base, ".git", "livexords_saved")
+        if not os.path.isdir(store):
+            return
+        saved = {}
+        for root, _, names in os.walk(store):
+            for n in names:
+                src = os.path.join(root, n)
+                with open(src, "rb") as f:
+                    saved[os.path.join(base, os.path.relpath(src, store))] = f.read()
+        lock = os.path.join(base, ".git", "livexords_autoupdate.lock")
+        busy = os.path.exists(lock) and time.time() - os.path.getmtime(lock) <= 900
+        if _write_files(saved) and not busy:
+            _drop_dir(store)
+            log("✅ Restored your settings from an interrupted update.", Fore.GREEN)
+    except Exception as e:
+        log(f"⚠️ Could not restore your settings, a copy is in .git/livexords_saved ({e})", Fore.YELLOW)
+
+
 def _roll_back(base, head, target, old, saved):
     """Kembalikan folder ke keadaan sebelum update. Tiap langkah berdiri sendiri."""
+    try:
+        _save_user_files(base, saved)
+    except OSError as e:
+        log(f"⚠️ Could not back up your settings ({e})", Fore.YELLOW)
+    # reset dulu selagi target bukan program yang sedang jalan: Windows menolak menggantinya
+    try:
+        _git(base, "reset", "--hard", head, timeout=300)
+    except Exception as e:
+        log(f"⚠️ Could not fully restore the folder, run update.bat / update.sh ({e})", Fore.YELLOW)
     try:
         if old and os.path.exists(old):
             os.replace(old, target)
     except OSError as e:
         log(f"⚠️ Could not restore the previous program, it is saved as {old} ({e})", Fore.YELLOW)
-    try:
-        keep = None
-        if old:
-            with open(target, "rb") as f:
-                keep = f.read()
-        _git(base, "reset", "--hard", head, timeout=300)
-        if keep is not None:
-            with open(target, "wb") as f:
-                f.write(keep)
-    except Exception as e:
-        log(f"⚠️ Could not fully restore the folder, run update.bat / update.sh ({e})", Fore.YELLOW)
-    for path, content in saved.items():
-        with open(path, "wb") as f:
-            f.write(content)
+    if _write_files(saved):
+        try:
+            _drop_dir(os.path.join(base, ".git", "livexords_saved"))
+        except OSError:
+            pass
 
 
 def _apply_update(base, script, bot):
@@ -194,6 +251,7 @@ def _apply_update(base, script, bot):
 
     _check_writable(base, fname)
     saved = _user_files(base)
+    _save_user_files(base, saved)
     target = os.path.join(base, fname)
     old = None
     try:
@@ -201,9 +259,9 @@ def _apply_update(base, script, bot):
             os.replace(target, target + ".old")
             old = target + ".old"
         _git(base, "reset", "--hard", "FETCH_HEAD", timeout=300)
-        for path, content in saved.items():
-            with open(path, "wb") as f:
-                f.write(content)
+        if not _write_files(saved):
+            raise RuntimeError("could not restore your settings")
+        _drop_dir(os.path.join(base, ".git", "livexords_saved"))
         if not as_python and os.name != "nt":
             os.chmod(target, 0o755)
     except BaseException:
